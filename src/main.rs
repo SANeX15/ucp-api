@@ -44,28 +44,51 @@ struct Job {
 
 #[tokio::main]
 async fn main() {
+    // Token check
+    if std::env::var("API_TOKEN")
+        .unwrap_or_default()
+        .trim()
+        .is_empty()
+    {
+        eprintln!("TOKEN NOT FOUND !!");
+        std::process::exit(1)
+    }
+
+    // set state
     let state: SharedState = Arc::new(Mutex::new(AppState::default()));
+
+    // create the routes
     let app = Router::new()
         .route("/health", get(get_health))
         .route("/jobs", post(create_job))
         .route("/jobs/{id}", get(get_job))
         .route("/jobs/{id}/print", post(print_job))
         .with_state(state);
+
+    // create the listener to check for routes
     let listener = tokio::net::TcpListener::bind("127.0.0.1:3000")
         .await
         .unwrap();
+
+    // start server
     axum::serve(listener, app).await.unwrap();
 }
 
+// Used to create print jobs
 async fn create_job(
     State(state): State<SharedState>,
     Json(job): Json<NewJob>,
 ) -> Result<Json<Job>, StatusCode> {
+    // check whether 0 < print copies < 51 and if card_type isn't defined
     if !(1..=50).contains(&job.copies) || job.card_type.is_empty() {
         return Err(StatusCode::BAD_REQUEST);
     }
+
+    // normal state lock procedure
     let mut state = state.lock().await;
     state.next_id += 1;
+
+    // create job in memory, from request
     let job = Job {
         id: state.next_id,
         card_type: job.card_type,
@@ -80,7 +103,10 @@ async fn get_job(
     State(state): State<SharedState>,
     Path(id): Path<u32>,
 ) -> Result<Json<Job>, StatusCode> {
+    // normal state lock procedure
     let state = state.lock().await;
+
+    // search for specific id in all jobs
     match state.jobs.iter().find(|j| j.id == id) {
         Some(job) => Ok(Json(job.clone())),
         None => Err(StatusCode::NOT_FOUND),
@@ -91,6 +117,7 @@ async fn print_job(
     State(state): State<SharedState>,
     Path(id): Path<u32>,
 ) -> Result<Json<Job>, StatusCode> {
+    // get job but with status check, starts print if condition met
     let job: Job = {
         let mut state = state.lock().await;
         match state.jobs.iter_mut().find(|j| j.id == id) {
@@ -102,8 +129,14 @@ async fn print_job(
             None => return Err(StatusCode::NOT_FOUND),
         }
     };
+
+    // demo printer action here
     let result = FakePrinter.print(job.id, &job.card_type, job.copies);
+
+    // normal state lock procedure
     let mut state = state.lock().await;
+
+    // find print job and check status AGAIN
     let stored = state.jobs.iter_mut().find(|j| j.id == id).unwrap();
     match result {
         Ok(()) => {
@@ -118,5 +151,6 @@ async fn print_job(
 }
 
 async fn get_health() -> String {
+    // server state checker UNIMPLEMENTED
     "ok".to_string()
 }
