@@ -57,7 +57,13 @@ async fn main() {
     axum::serve(listener, app).await.unwrap();
 }
 
-async fn create_job(State(state): State<SharedState>, Json(job): Json<NewJob>) -> Json<Job> {
+async fn create_job(
+    State(state): State<SharedState>,
+    Json(job): Json<NewJob>,
+) -> Result<Json<Job>, StatusCode> {
+    if !(1..=50).contains(&job.copies) || job.card_type.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     let mut state = state.lock().await;
     state.next_id += 1;
     let job = Job {
@@ -67,7 +73,7 @@ async fn create_job(State(state): State<SharedState>, Json(job): Json<NewJob>) -
         copies: job.copies,
     };
     state.jobs.push(job.clone());
-    Json(job)
+    Ok(Json(job))
 }
 
 async fn get_job(
