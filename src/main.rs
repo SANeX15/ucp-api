@@ -1,8 +1,12 @@
+mod printer;
+
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{Path, State},
+    http::StatusCode,
     routing::{get, post},
 };
+use printer::{FakePrinter, Printer};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -44,6 +48,8 @@ async fn main() {
     let app = Router::new()
         .route("/health", get(get_health))
         .route("/jobs", post(create_job))
+        .route("/jobs/{id}", get(get_job))
+        .route("/jobs/{id}/print", post(print_job))
         .with_state(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:3000")
         .await
@@ -62,6 +68,47 @@ async fn create_job(State(state): State<SharedState>, Json(job): Json<NewJob>) -
     };
     state.jobs.push(job.clone());
     Json(job)
+}
+
+async fn get_job(
+    State(state): State<SharedState>,
+    Path(id): Path<u32>,
+) -> Result<Json<Job>, StatusCode> {
+    let state = state.lock().await;
+    match state.jobs.iter().find(|j| j.id == id) {
+        Some(job) => Ok(Json(job.clone())),
+        None => Err(StatusCode::NOT_FOUND),
+    }
+}
+
+async fn print_job(
+    State(state): State<SharedState>,
+    Path(id): Path<u32>,
+) -> Result<Json<Job>, StatusCode> {
+    let job: Job = {
+        let mut state = state.lock().await;
+        match state.jobs.iter_mut().find(|j| j.id == id) {
+            Some(job) if job.status != Status::InQueue => return Err(StatusCode::CONFLICT),
+            Some(job) => {
+                job.status = Status::Printing;
+                job.clone()
+            }
+            None => return Err(StatusCode::NOT_FOUND),
+        }
+    };
+    let result = FakePrinter.print(job.id, &job.card_type, job.copies);
+    let mut state = state.lock().await;
+    let stored = state.jobs.iter_mut().find(|j| j.id == id).unwrap();
+    match result {
+        Ok(()) => {
+            stored.status = Status::Printed;
+            Ok(Json(stored.clone()))
+        }
+        Err(_) => {
+            stored.status = Status::InQueue;
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+    }
 }
 
 async fn get_health() -> String {
