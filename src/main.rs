@@ -2,8 +2,12 @@ mod printer;
 
 use axum::{
     Json, Router,
+    extract::Request,
     extract::{Path, State},
-    http::StatusCode,
+    http::{StatusCode, header},
+    middleware,
+    middleware::Next,
+    response::Response,
     routing::{get, post},
 };
 use printer::{FakePrinter, Printer};
@@ -45,24 +49,26 @@ struct Job {
 #[tokio::main]
 async fn main() {
     // Token check
-    if std::env::var("API_TOKEN")
-        .unwrap_or_default()
-        .trim()
-        .is_empty()
-    {
+    let tmptoken = std::env::var("API_TOKEN").unwrap_or_default();
+    let tmptoken = tmptoken.trim();
+
+    if tmptoken.is_empty() {
         eprintln!("TOKEN NOT FOUND !!");
         std::process::exit(1)
-    }
+    };
+
+    let token: Arc<str> = tmptoken.into();
 
     // set state
     let state: SharedState = Arc::new(Mutex::new(AppState::default()));
 
     // create the routes
     let app = Router::new()
-        .route("/health", get(get_health))
         .route("/jobs", post(create_job))
         .route("/jobs/{id}", get(get_job))
         .route("/jobs/{id}/print", post(print_job))
+        .route_layer(middleware::from_fn_with_state(token, require_token))
+        .route("/health", get(get_health))
         .with_state(state);
 
     // create the listener to check for routes
@@ -72,6 +78,18 @@ async fn main() {
 
     // start server
     axum::serve(listener, app).await.unwrap();
+}
+
+async fn require_token(
+    State(token): State<Arc<str>>,
+    req: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    let expected = format!("Bearer {token}");
+    match req.headers().get(header::AUTHORIZATION) {
+        Some(value) if value.as_bytes() == expected.as_bytes() => Ok(next.run(req).await),
+        _ => Err(StatusCode::UNAUTHORIZED),
+    }
 }
 
 // Used to create print jobs
