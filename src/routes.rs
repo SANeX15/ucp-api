@@ -43,36 +43,21 @@ pub async fn create_job(
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    // normal state lock procedure
-    let mut state = state.lock().await;
-    state.next_id += 1;
-
-    // create job in memory, from request
-    let job = Job {
-        id: state.next_id,
-        card_type: job.card_type,
-        status: Status::InQueue,
-        copies: job.copies,
-        copies_printed: 0,
-        last_error: None,
-        front_image: None,
-        back_image: None,
-        uploading: false,
-    };
-    state.jobs.push(job.clone());
-    Ok(Json(job))
+    let state = state.lock().await;
+    let created = state
+        .store
+        .create_job(&job.card_type, job.copies)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(created))
 }
 
 pub async fn get_job(
     State(state): State<SharedState>,
     Path(id): Path<u32>,
 ) -> Result<Json<Job>, StatusCode> {
-    // normal state lock procedure
     let state = state.lock().await;
-
-    // search for specific id in all jobs
-    match state.jobs.iter().find(|j| j.id == id) {
-        Some(job) => Ok(Json(job.clone())),
+    match state.load_job(id)? {
+        Some(job) => Ok(Json(job)),
         None => Err(StatusCode::NOT_FOUND),
     }
 }
@@ -127,15 +112,13 @@ async fn handle_upload_images(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let mut state = state.lock().await;
-    let job = state
-        .jobs
-        .iter_mut()
-        .find(|j| j.id == id)
+    let state = state.lock().await;
+    let updated = state
+        .store
+        .set_images(id, &front_name, back_name.as_deref())
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .ok_or(StatusCode::NOT_FOUND)?;
-    job.front_image = Some(front_name);
-    job.back_image = back_name;
-    Ok(Json(job.clone()))
+    Ok(Json(updated))
 }
 
 pub async fn print_job(
@@ -161,37 +144,43 @@ pub async fn run_print_job<P>(
 where
     P: Printer + Send + 'static,
 {
-    let (print_job, remaining): (PrintJob, u32) = {
-        let mut state = state.lock().await;
-        match state.jobs.iter_mut().find(|j| j.id == id) {
-            Some(job) if job.status != Status::InQueue || job.uploading => {
-                return Err(StatusCode::CONFLICT);
-            }
-            Some(job) => {
-                let front_name = job.front_image.as_ref().ok_or(StatusCode::CONFLICT)?;
-                let remaining = job.copies.saturating_sub(job.copies_printed);
-                if remaining == 0 {
-                    return Err(StatusCode::CONFLICT);
-                }
-
-                let job_dir = PathBuf::from(UPLOADS_DIR).join(job.id.to_string());
-                let front_image = job_dir.join(front_name);
-                let back_image = job.back_image.as_ref().map(|b| job_dir.join(b));
-
-                job.status = Status::Printing;
-                (
-                    PrintJob {
-                        job_id: job.id,
-                        card_type: job.card_type.clone(),
-                        copies: remaining,
-                        front_image,
-                        back_image,
-                    },
-                    remaining,
-                )
-            }
-            None => return Err(StatusCode::NOT_FOUND),
+    let (print_job, remaining, base_copies_printed, total_copies): (PrintJob, u32, u32, u32) = {
+        let state = state.lock().await;
+        let job = state.load_job(id)?.ok_or(StatusCode::NOT_FOUND)?;
+        if job.status != Status::InQueue || job.uploading {
+            return Err(StatusCode::CONFLICT);
         }
+
+        let front_name = job.front_image.as_ref().ok_or(StatusCode::CONFLICT)?;
+        let remaining = job.copies.saturating_sub(job.copies_printed);
+        if remaining == 0 {
+            return Err(StatusCode::CONFLICT);
+        }
+
+        let job_dir = PathBuf::from(UPLOADS_DIR).join(job.id.to_string());
+        let front_image = job_dir.join(front_name);
+        let back_image = job.back_image.as_ref().map(|b| job_dir.join(b));
+
+        // Record Printing in SQLite BEFORE calling the printer.
+        // If this write fails, we return 500 and never print.
+        state
+            .store
+            .set_status(id, Status::Printing, job.copies_printed, None)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .ok_or(StatusCode::NOT_FOUND)?;
+
+        (
+            PrintJob {
+                job_id: job.id,
+                card_type: job.card_type,
+                copies: remaining,
+                front_image,
+                back_image,
+            },
+            remaining,
+            job.copies_printed,
+            job.copies,
+        )
     };
 
     // Run both printing and the final status update inside a spawned task so a
@@ -200,45 +189,59 @@ where
     let handle = tokio::spawn(async move {
         let print_result = tokio::task::spawn_blocking(move || printer.print(&print_job)).await;
 
-        let mut state = task_state.lock().await;
-        let stored = state
-            .jobs
-            .iter_mut()
-            .find(|j| j.id == id)
-            .ok_or(StatusCode::NOT_FOUND)?;
-
-        match print_result {
-            Ok(Ok(())) => {
-                stored.copies_printed = stored
-                    .copies_printed
+        let (next_status, next_printed, last_error, print_ok) = match print_result {
+            Ok(Ok(())) => (
+                Status::Printed,
+                base_copies_printed
                     .saturating_add(remaining)
-                    .min(stored.copies);
-                stored.status = Status::Printed;
-                stored.last_error = None;
-                Ok(stored.clone())
-            }
+                    .min(total_copies),
+                None,
+                true,
+            ),
             Ok(Err(PrintError::ConfirmedFailure(message))) => {
                 // Confirmed nothing printed in this attempt; keep running total untouched.
-                stored.status = Status::InQueue;
-                stored.last_error = Some(message);
-                Err(StatusCode::INTERNAL_SERVER_ERROR)
+                (Status::InQueue, base_copies_printed, Some(message), false)
             }
             Ok(Err(PrintError::Unknown {
                 message,
                 copies_printed,
-            })) => {
-                stored.copies_printed = stored
-                    .copies_printed
+            })) => (
+                Status::NeedsReview,
+                base_copies_printed
                     .saturating_add(copies_printed)
-                    .min(stored.copies);
-                stored.status = Status::NeedsReview;
-                stored.last_error = Some(message);
-                Err(StatusCode::INTERNAL_SERVER_ERROR)
-            }
+                    .min(total_copies),
+                Some(message),
+                false,
+            ),
             // Panic inside `spawn_blocking`: outcome is unknown, keep running total untouched.
-            Err(_) => {
-                stored.status = Status::NeedsReview;
-                stored.last_error = Some("printer panicked; outcome unknown".to_string());
+            Err(_) => (
+                Status::NeedsReview,
+                base_copies_printed,
+                Some("printer panicked; outcome unknown".to_string()),
+                false,
+            ),
+        };
+
+        let mut state = task_state.lock().await;
+        match state
+            .store
+            .set_status(id, next_status, next_printed, last_error.as_deref())
+        {
+            Ok(Some(saved)) => {
+                state.pending_review.remove(&id);
+                if print_ok {
+                    Ok(saved)
+                } else {
+                    Err(StatusCode::INTERNAL_SERVER_ERROR)
+                }
+            }
+            Ok(None) => Err(StatusCode::NOT_FOUND),
+            Err(db_err) => {
+                // Do NOT leave the job stuck in Printing and never report unsaved success.
+                state.pending_review.insert(
+                    id,
+                    format!("failed to save print outcome ({db_err}); manual review required"),
+                );
                 Err(StatusCode::INTERNAL_SERVER_ERROR)
             }
         }
@@ -255,6 +258,7 @@ where
 mod tests {
     use super::*;
     use crate::state::AppState;
+    use crate::store::JobStore;
     use std::time::{SystemTime, UNIX_EPOCH};
     use tokio::sync::Mutex;
 
@@ -276,20 +280,17 @@ mod tests {
         copies: u32,
         copies_printed: u32,
     ) -> SharedState {
-        Arc::new(Mutex::new(AppState {
-            jobs: vec![Job {
-                id: 1,
-                card_type: "standard".to_string(),
-                status,
-                copies,
-                copies_printed,
-                last_error: None,
-                front_image: front_image.map(str::to_owned),
-                back_image: None,
-                uploading: false,
-            }],
-            next_id: 1,
-        }))
+        let store = JobStore::open_in_memory().expect("open in-memory db");
+        let job = store.create_job("standard", copies).expect("create job");
+        if let Some(front) = front_image {
+            store
+                .set_images(job.id, front, None)
+                .expect("set front image");
+        }
+        store
+            .set_status(job.id, status, copies_printed, None)
+            .expect("set status");
+        Arc::new(Mutex::new(AppState::new(store)))
     }
 
     struct PanicPrinter;
@@ -392,8 +393,9 @@ mod tests {
         assert_eq!(res.err(), Some(StatusCode::INTERNAL_SERVER_ERROR));
 
         let guard = state.lock().await;
-        assert_eq!(guard.jobs[0].status, Status::NeedsReview);
-        assert_eq!(guard.jobs[0].copies_printed, 1);
+        let job = guard.load_job(1).expect("db").expect("job");
+        assert_eq!(job.status, Status::NeedsReview);
+        assert_eq!(job.copies_printed, 1);
     }
 
     #[tokio::test]
@@ -403,8 +405,9 @@ mod tests {
         assert_eq!(res.err(), Some(StatusCode::INTERNAL_SERVER_ERROR));
 
         let guard = state.lock().await;
-        assert_eq!(guard.jobs[0].status, Status::InQueue);
-        assert_eq!(guard.jobs[0].copies_printed, 1);
+        let job = guard.load_job(1).expect("db").expect("job");
+        assert_eq!(job.status, Status::InQueue);
+        assert_eq!(job.copies_printed, 1);
     }
 
     #[tokio::test]
@@ -423,8 +426,9 @@ mod tests {
         assert_eq!(res.err(), Some(StatusCode::INTERNAL_SERVER_ERROR));
         {
             let guard = state.lock().await;
-            assert_eq!(guard.jobs[0].status, Status::NeedsReview);
-            assert_eq!(guard.jobs[0].copies_printed, 1);
+            let job = guard.load_job(1).expect("db").expect("job");
+            assert_eq!(job.status, Status::NeedsReview);
+            assert_eq!(job.copies_printed, 1);
         }
 
         // Cannot print or replace images while in NeedsReview.
@@ -524,17 +528,43 @@ mod tests {
         }
 
         // Job is Printing while the printer is still busy.
-        assert_eq!(state.lock().await.jobs[0].status, Status::Printing);
+        assert_eq!(
+            state
+                .lock()
+                .await
+                .load_job(1)
+                .expect("db")
+                .expect("job")
+                .status,
+            Status::Printing
+        );
 
         // Allow the printer to finish; the spawned task should update status to Printed.
         finish.store(true, std::sync::atomic::Ordering::SeqCst);
         for _ in 0..50 {
-            if state.lock().await.jobs[0].status == Status::Printed {
+            if state
+                .lock()
+                .await
+                .load_job(1)
+                .expect("db")
+                .expect("job")
+                .status
+                == Status::Printed
+            {
                 return;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        assert_eq!(state.lock().await.jobs[0].status, Status::Printed);
+        assert_eq!(
+            state
+                .lock()
+                .await
+                .load_job(1)
+                .expect("db")
+                .expect("job")
+                .status,
+            Status::Printed
+        );
     }
 
     #[tokio::test]
@@ -544,5 +574,148 @@ mod tests {
             let res = reserve_job_for_upload(&state, 1).await;
             assert_eq!(res.err(), Some(StatusCode::CONFLICT));
         }
+    }
+
+    #[test]
+    fn sqlite_persists_jobs_and_never_reuses_ids() {
+        let dir = temp_dir("sqlite-persist");
+        let db_path = dir.join("test.db");
+
+        {
+            let store = JobStore::open(&db_path).expect("open db");
+            let j1 = store.create_job("standard", 2).expect("create j1");
+            assert_eq!(j1.id, 1);
+            // Delete row to verify AUTOINCREMENT never reuses ID 1.
+            store
+                .execute_raw("DELETE FROM jobs WHERE id = 1;")
+                .expect("delete");
+        }
+
+        {
+            let store = JobStore::open(&db_path).expect("reopen db");
+            let j2 = store.create_job("student", 1).expect("create j2");
+            assert_eq!(j2.id, 2);
+            let loaded = store.get_job(2).expect("load").expect("exists");
+            assert_eq!(loaded.card_type, "student");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sqlite_startup_moves_printing_to_needs_review() {
+        let dir = temp_dir("sqlite-recovery");
+        let db_path = dir.join("test.db");
+
+        {
+            let store = JobStore::open(&db_path).expect("open db");
+            let j = store.create_job("standard", 2).expect("create job");
+            store
+                .set_status(j.id, Status::Printing, 0, None)
+                .expect("set printing");
+        }
+
+        {
+            let store = JobStore::open(&db_path).expect("reopen db");
+            let loaded = store.get_job(1).expect("load").expect("exists");
+            assert_eq!(loaded.status, Status::NeedsReview);
+            assert!(loaded.last_error.is_some());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn db_failure_before_print_never_calls_printer() {
+        let state = state_with_job(Status::InQueue, Some("front.png"));
+        {
+            let guard = state.lock().await;
+            guard
+                .store
+                .execute_raw(
+                    "CREATE TRIGGER block_update BEFORE UPDATE ON jobs
+                     BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+                )
+                .expect("create trigger");
+        }
+
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let res = run_print_job(
+            state.clone(),
+            1,
+            RecordingPrinter {
+                recorded_copies: recorded.clone(),
+            },
+        )
+        .await;
+        assert_eq!(res.err(), Some(StatusCode::INTERNAL_SERVER_ERROR));
+        assert!(recorded.lock().expect("record lock").is_empty());
+    }
+
+    #[tokio::test]
+    async fn db_failure_after_print_sets_needs_review_and_is_resolvable() {
+        let state = state_with_job(Status::InQueue, Some("front.png"));
+        {
+            let guard = state.lock().await;
+            // Fail only when transitioning away from Printing (i.e. post-print save).
+            guard
+                .store
+                .execute_raw(
+                    "CREATE TRIGGER block_post_print BEFORE UPDATE ON jobs
+                     WHEN OLD.status = 'Printing'
+                     BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+                )
+                .expect("create trigger");
+        }
+
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let res = run_print_job(
+            state.clone(),
+            1,
+            RecordingPrinter {
+                recorded_copies: recorded.clone(),
+            },
+        )
+        .await;
+        // Must NOT report 200 OK when save failed.
+        assert_eq!(res.err(), Some(StatusCode::INTERNAL_SERVER_ERROR));
+        assert_eq!(*recorded.lock().expect("record lock"), vec![2]);
+
+        // Must NOT stay stuck in Printing; must be NeedsReview immediately.
+        {
+            let guard = state.lock().await;
+            let job = guard.load_job(1).expect("db").expect("job");
+            assert_eq!(job.status, Status::NeedsReview);
+        }
+
+        // Must NOT reprint automatically.
+        let retry = run_print_job(
+            state.clone(),
+            1,
+            RecordingPrinter {
+                recorded_copies: recorded.clone(),
+            },
+        )
+        .await;
+        assert_eq!(retry.err(), Some(StatusCode::CONFLICT));
+
+        // Once the DB works again, operator can resolve it as Printed.
+        {
+            let guard = state.lock().await;
+            guard
+                .store
+                .execute_raw("DROP TRIGGER block_post_print;")
+                .expect("drop trigger");
+        }
+        let resolved = resolve_job_inner(&state, 1, 2).await.expect("resolve");
+        assert_eq!(resolved.status, Status::Printed);
+        assert_eq!(resolved.copies_printed, 2);
+
+        // Verify the resolved state is actually persisted in SQLite.
+        let guard = state.lock().await;
+        assert!(guard.pending_review.is_empty());
+        let saved = guard.store.get_job(1).expect("db").expect("job");
+        assert_eq!(saved.status, Status::Printed);
+        assert_eq!(saved.copies_printed, 2);
     }
 }

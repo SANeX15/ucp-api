@@ -2,6 +2,7 @@ mod images;
 mod printer;
 mod routes;
 mod state;
+mod store;
 
 use axum::{
     Router,
@@ -15,7 +16,10 @@ use routes::{
 };
 use state::{AppState, SharedState};
 use std::sync::Arc;
+use store::JobStore;
 use tokio::sync::Mutex;
+
+const DEFAULT_DB_PATH: &str = "data/ucp.db";
 
 #[tokio::main]
 async fn main() {
@@ -30,8 +34,18 @@ async fn main() {
 
     let token: Arc<str> = tmptoken.into();
 
+    // open SQLite database (single source of truth for jobs)
+    let db_path = std::env::var("DATABASE_PATH").unwrap_or_else(|_| DEFAULT_DB_PATH.to_string());
+    let store = match JobStore::open(&db_path) {
+        Ok(store) => store,
+        Err(err) => {
+            eprintln!("failed to open database '{db_path}': {err}");
+            std::process::exit(1);
+        }
+    };
+
     // set state
-    let state: SharedState = Arc::new(Mutex::new(AppState::default()));
+    let state: SharedState = Arc::new(Mutex::new(AppState::new(store)));
 
     // create the routes
     let app = Router::new()
