@@ -1,0 +1,8 @@
+[package]
+name = "evolis"
+version = "0.1.0"
+edition = "2024"
+links = "evolis_safe"
+
+[dependencies]
+evolis-sys = { path = "../evolis-sys" }
