@@ -23,6 +23,7 @@ fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rustc-link-search=native={}", lib_dir.display());
     println!("cargo::rustc-link-lib=dylib=evolis");
+    println!("cargo::metadata=LIB_DIR={}", lib_dir.display());
 
     if target_os == "linux" {
         // Embed the vendor library directory as rpath so Cargo-run binaries,
