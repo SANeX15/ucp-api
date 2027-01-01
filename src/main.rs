@@ -34,10 +34,17 @@ async fn main() {
 
     let token: Arc<str> = tmptoken.into();
 
-    // open SQLite database (single source of truth for jobs)
+    // open SQLite database (exclusive lock taken before touching the database)
     let db_path = std::env::var("DATABASE_PATH").unwrap_or_else(|_| DEFAULT_DB_PATH.to_string());
     let store = match JobStore::open(&db_path) {
         Ok(store) => store,
+        Err(store::OpenStoreError::AlreadyRunning { lock_path }) => {
+            eprintln!(
+                "another instance is already running (lock '{}' is held)",
+                lock_path.display()
+            );
+            std::process::exit(1);
+        }
         Err(err) => {
             eprintln!("failed to open database '{db_path}': {err}");
             std::process::exit(1);

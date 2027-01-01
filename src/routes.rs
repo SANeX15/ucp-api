@@ -625,6 +625,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn second_instance_cannot_open_or_recover_locked_db() {
+        let dir = temp_dir("sqlite-lock");
+        let db_path = dir.join("test.db");
+
+        let first = JobStore::open(&db_path).expect("first open");
+        let job = first.create_job("standard", 2).expect("create job");
+        first
+            .set_status(job.id, Status::Printing, 0, None)
+            .expect("set printing");
+
+        // Second open on the same path must fail with AlreadyRunning.
+        match JobStore::open(&db_path) {
+            Err(crate::store::OpenStoreError::AlreadyRunning { .. }) => {}
+            Err(other) => panic!("expected AlreadyRunning, got: {other}"),
+            Ok(_) => panic!("second open unexpectedly succeeded"),
+        }
+
+        // First instance's active Printing job must NOT have been touched.
+        let still_printing = first.get_job(job.id).expect("load").expect("exists");
+        assert_eq!(still_printing.status, Status::Printing);
+
+        // Once the first instance drops, reopening succeeds and recovers to NeedsReview.
+        drop(first);
+        let second = JobStore::open(&db_path).expect("reopen after drop");
+        let recovered = second.get_job(job.id).expect("load").expect("exists");
+        assert_eq!(recovered.status, Status::NeedsReview);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn db_failure_before_print_never_calls_printer() {
         let state = state_with_job(Status::InQueue, Some("front.png"));

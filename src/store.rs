@@ -1,41 +1,113 @@
 use crate::state::{Job, Status};
 use rusqlite::{Connection, OptionalExtension, params};
-use std::path::Path;
+use std::fmt;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug)]
+pub enum OpenStoreError {
+    AlreadyRunning {
+        lock_path: PathBuf,
+    },
+    LockIo {
+        lock_path: PathBuf,
+        source: io::Error,
+    },
+    Sqlite(rusqlite::Error),
+}
+
+impl fmt::Display for OpenStoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            OpenStoreError::AlreadyRunning { lock_path } => write!(
+                f,
+                "another instance is already running (lock '{}' is held)",
+                lock_path.display()
+            ),
+            OpenStoreError::LockIo { lock_path, source } => write!(
+                f,
+                "failed to lock database file '{}': {source}",
+                lock_path.display()
+            ),
+            OpenStoreError::Sqlite(err) => write!(f, "sqlite error: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for OpenStoreError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            OpenStoreError::AlreadyRunning { .. } => None,
+            OpenStoreError::LockIo { source, .. } => Some(source),
+            OpenStoreError::Sqlite(err) => Some(err),
+        }
+    }
+}
+
+impl From<rusqlite::Error> for OpenStoreError {
+    fn from(err: rusqlite::Error) -> Self {
+        OpenStoreError::Sqlite(err)
+    }
+}
 
 pub struct JobStore {
     conn: Connection,
+    _lock: Option<File>,
 }
 
 impl JobStore {
-    /// Open (or create) the SQLite database file, initialize schema, and recover
-    /// any jobs left in `Printing` from a previous crash/restart to `NeedsReview`.
-    pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Self> {
+    /// Acquire an exclusive lock on `<path>.lock`, open (or create) the SQLite
+    /// database file, initialize schema, and recover any jobs left in `Printing`
+    /// from a previous crash/restart to `NeedsReview`.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, OpenStoreError> {
         let path = path.as_ref();
+        let lock_path = lock_file_path(path);
+
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
-            std::fs::create_dir_all(parent).map_err(|err| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    0,
-                    rusqlite::types::Type::Text,
-                    Box::new(err),
-                )
+            fs::create_dir_all(parent).map_err(|source| OpenStoreError::LockIo {
+                lock_path: lock_path.clone(),
+                source,
             })?;
+        }
+
+        // Take the exclusive lock BEFORE opening SQLite or running startup recovery.
+        let lock_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|source| OpenStoreError::LockIo {
+                lock_path: lock_path.clone(),
+                source,
+            })?;
+
+        match lock_file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                return Err(OpenStoreError::AlreadyRunning { lock_path });
+            }
+            Err(TryLockError::Error(source)) => {
+                return Err(OpenStoreError::LockIo { lock_path, source });
+            }
         }
 
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
-        Self::init(conn)
+        Self::init(conn, Some(lock_file)).map_err(OpenStoreError::Sqlite)
     }
 
     #[cfg(test)]
     pub fn open_in_memory() -> rusqlite::Result<Self> {
         let conn = Connection::open_in_memory()?;
-        Self::init(conn)
+        Self::init(conn, None)
     }
 
-    fn init(conn: Connection) -> rusqlite::Result<Self> {
+    fn init(conn: Connection, lock: Option<File>) -> rusqlite::Result<Self> {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS jobs (
                 id             INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -61,7 +133,7 @@ impl JobStore {
             ],
         )?;
 
-        Ok(Self { conn })
+        Ok(Self { conn, _lock: lock })
     }
 
     pub fn create_job(&self, card_type: &str, copies: u32) -> rusqlite::Result<Job> {
@@ -143,6 +215,12 @@ impl JobStore {
     pub fn execute_raw(&self, sql: &str) -> rusqlite::Result<()> {
         self.conn.execute_batch(sql)
     }
+}
+
+fn lock_file_path(db_path: &Path) -> PathBuf {
+    let mut os = db_path.as_os_str().to_owned();
+    os.push(".lock");
+    PathBuf::from(os)
 }
 
 fn status_to_str(status: Status) -> &'static str {
