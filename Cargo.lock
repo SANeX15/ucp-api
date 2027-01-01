@@ -959,6 +959,7 @@ name = "ucp-api"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "evolis",
  "image",
  "rusqlite",
  "serde",

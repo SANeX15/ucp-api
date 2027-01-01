@@ -51,8 +51,22 @@ async fn main() {
         }
     };
 
+    // select printer backend (defaults to FakePrinter)
+    let printer_backend = std::env::var("PRINTER_BACKEND").ok();
+    let evolis_name = std::env::var("EVOLIS_PRINTER_NAME").ok();
+    let printer = match printer::select_printer_from_env(
+        printer_backend.as_deref(),
+        evolis_name.as_deref(),
+    ) {
+        Ok(printer) => printer,
+        Err(err) => {
+            eprintln!("printer configuration error: {err}");
+            std::process::exit(1);
+        }
+    };
+
     // set state
-    let state: SharedState = Arc::new(Mutex::new(AppState::new(store)));
+    let state: SharedState = Arc::new(Mutex::new(AppState::with_printer(store, printer)));
 
     // create the routes
     let app = Router::new()

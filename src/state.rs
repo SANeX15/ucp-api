@@ -1,3 +1,4 @@
+use crate::printer::PrinterBackend;
 use crate::store::JobStore;
 use axum::Json;
 use axum::http::StatusCode;
@@ -9,8 +10,13 @@ use tokio::sync::Mutex;
 pub struct AppState {
     /// SQLite is the single source of truth for all persisted jobs.
     pub store: JobStore,
+    /// Selected printer backend (defaults to `FakePrinter`).
+    pub printer: PrinterBackend,
     /// Transient in-memory set of jobs currently uploading images.
     pub uploading: HashSet<u32>,
+    /// Currently printing job ID, ensuring only one print runs at a time
+    /// across all jobs.
+    pub active_print: Option<u32>,
     /// Jobs whose post-print DB save failed. Overlaid as `NeedsReview` so they
     /// never appear stuck in `Printing` and cannot be reprinted automatically
     /// until an operator resolves them and the DB write succeeds.
@@ -18,10 +24,17 @@ pub struct AppState {
 }
 
 impl AppState {
+    #[cfg(test)]
     pub fn new(store: JobStore) -> Self {
+        Self::with_printer(store, PrinterBackend::default())
+    }
+
+    pub fn with_printer(store: JobStore, printer: PrinterBackend) -> Self {
         Self {
             store,
+            printer,
             uploading: HashSet::new(),
+            active_print: None,
             pending_review: HashMap::new(),
         }
     }

@@ -8,6 +8,7 @@ edition = "2024"
 
 [dependencies]
 axum = { version = "0.8.9", features = ["multipart"] }
+evolis = { path = "evolis" }
 image = { version = "0.25.10", default-features = false, features = ["png", "bmp"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive"] }

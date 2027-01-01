@@ -1,5 +1,7 @@
 use std::ffi::NulError;
 use std::fmt;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+use std::path::Path;
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 use std::ffi::{CStr, CString, c_char};
@@ -13,6 +15,8 @@ use std::ptr::NonNull;
 pub enum Error {
     /// The printer name contained an interior NUL byte.
     InvalidPrinterName(NulError),
+    /// A file path was not valid UTF-8 or contained an interior NUL byte.
+    InvalidPath(String),
     /// `evolis_open` returned a null pointer.
     OpenFailed { name: String },
     /// A `libevolis` call returned a non-zero error code.
@@ -25,6 +29,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::InvalidPrinterName(err) => write!(f, "invalid printer name: {err}"),
+            Error::InvalidPath(path) => write!(f, "invalid path: {path}"),
             Error::OpenFailed { name } => write!(f, "failed to open printer '{name}'"),
             Error::Sdk { code, message } => write!(f, "libevolis error {code}: {message}"),
             Error::UnsupportedPlatform => {
@@ -96,6 +101,23 @@ pub struct PrinterState {
     pub major_name: String,
     pub minor_code: i32,
     pub minor_name: String,
+}
+
+/// Card face selector for printing (`evolis_face_t`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Face {
+    Front,
+    Back,
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+impl Face {
+    fn to_sys(self) -> evolis_sys::evolis_face_t {
+        match self {
+            Face::Front => evolis_sys::evolis_face_e_EVOLIS_FA_FRONT,
+            Face::Back => evolis_sys::evolis_face_e_EVOLIS_FA_BACK,
+        }
+    }
 }
 
 /// Safe handle to an open Evolis printer connection.
@@ -242,6 +264,76 @@ impl Connection {
     /// Read printer state on an unsupported target OS.
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     pub fn state(&mut self) -> Result<PrinterState, Error> {
+        Err(Error::UnsupportedPlatform)
+    }
+
+    /// Initialize a new printing session on the printer (`evolis_print_init`).
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub fn print_init(&mut self) -> Result<(), Error> {
+        // Safety: `self.handle` is a valid, open printer handle.
+        let rc = unsafe { evolis_sys::evolis_print_init(self.handle.as_ptr()) };
+        check_rc(rc)
+    }
+
+    /// Initialize a printing session on an unsupported target OS.
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    pub fn print_init(&mut self) -> Result<(), Error> {
+        Err(Error::UnsupportedPlatform)
+    }
+
+    /// Clear all settings and images from the current printing session (`evolis_print_clear`).
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub fn print_clear(&mut self) {
+        // Safety: `self.handle` is a valid, open printer handle.
+        unsafe { evolis_sys::evolis_print_clear(self.handle.as_ptr()) };
+    }
+
+    /// Clear the printing session on an unsupported target OS.
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    pub fn print_clear(&mut self) {}
+
+    /// Set the image file path to print on `face` (`evolis_print_set_imagep`).
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub fn print_set_image_path(&mut self, face: Face, path: &Path) -> Result<(), Error> {
+        let path_str = path
+            .to_str()
+            .ok_or_else(|| Error::InvalidPath(path.display().to_string()))?;
+        let c_path =
+            CString::new(path_str).map_err(|_| Error::InvalidPath(path.display().to_string()))?;
+        // Safety: `self.handle` is a valid, open printer handle and `c_path` is a
+        // valid NUL-terminated C string that outlives this call.
+        let rc = unsafe {
+            evolis_sys::evolis_print_set_imagep(
+                self.handle.as_ptr(),
+                face.to_sys(),
+                c_path.as_ptr(),
+            )
+        };
+        check_rc(rc)
+    }
+
+    /// Set the image file path on an unsupported target OS.
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    pub fn print_set_image_path(
+        &mut self,
+        _face: Face,
+        _path: &std::path::Path,
+    ) -> Result<(), Error> {
+        Err(Error::UnsupportedPlatform)
+    }
+
+    /// Execute the configured print session with a timeout in **seconds**
+    /// (`evolis_print_exect`, per `evolis.h`).
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub fn print_exec_timeout(&mut self, timeout_secs: i32) -> Result<(), Error> {
+        // Safety: `self.handle` is a valid, open printer handle.
+        let rc = unsafe { evolis_sys::evolis_print_exect(self.handle.as_ptr(), timeout_secs) };
+        check_rc(rc)
+    }
+
+    /// Execute the print session on an unsupported target OS.
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    pub fn print_exec_timeout(&mut self, _timeout_secs: i32) -> Result<(), Error> {
         Err(Error::UnsupportedPlatform)
     }
 }

@@ -1,7 +1,7 @@
 use crate::images::{
     MAX_IMAGE_BYTES, UPLOADS_DIR, read_limited_field, validate_image_async, write_job_images,
 };
-use crate::printer::{FakePrinter, PrintError, PrintJob, Printer};
+use crate::printer::{PrintError, PrintJob, Printer};
 use crate::state::{
     Job, NewJob, ResolveJob, SharedState, Status, UploadGuard, reserve_job_for_upload,
     resolve_job_inner,
@@ -125,7 +125,8 @@ pub async fn print_job(
     State(state): State<SharedState>,
     Path(id): Path<u32>,
 ) -> Result<Json<Job>, StatusCode> {
-    run_print_job(state, id, FakePrinter::default()).await
+    let printer = state.lock().await.printer.clone();
+    run_print_job(state, id, printer).await
 }
 
 pub async fn resolve_job(
@@ -145,7 +146,11 @@ where
     P: Printer + Send + 'static,
 {
     let (print_job, remaining, base_copies_printed, total_copies): (PrintJob, u32, u32, u32) = {
-        let state = state.lock().await;
+        let mut state = state.lock().await;
+        // Allow only one print at a time across all jobs.
+        if state.active_print.is_some() {
+            return Err(StatusCode::CONFLICT);
+        }
         let job = state.load_job(id)?.ok_or(StatusCode::NOT_FOUND)?;
         if job.status != Status::InQueue || job.uploading {
             return Err(StatusCode::CONFLICT);
@@ -168,6 +173,7 @@ where
             .set_status(id, Status::Printing, job.copies_printed, None)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
             .ok_or(StatusCode::NOT_FOUND)?;
+        state.active_print = Some(id);
 
         (
             PrintJob {
@@ -223,6 +229,7 @@ where
         };
 
         let mut state = task_state.lock().await;
+        state.active_print = None;
         match state
             .store
             .set_status(id, next_status, next_printed, last_error.as_deref())
@@ -257,6 +264,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::printer::FakePrinter;
     use crate::state::AppState;
     use crate::store::JobStore;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -748,5 +756,44 @@ mod tests {
         let saved = guard.store.get_job(1).expect("db").expect("job");
         assert_eq!(saved.status, Status::Printed);
         assert_eq!(saved.copies_printed, 2);
+    }
+
+    #[tokio::test]
+    async fn only_one_print_at_a_time_across_jobs() {
+        let store = JobStore::open_in_memory().expect("open db");
+        let j1 = store.create_job("standard", 1).expect("j1");
+        let j2 = store.create_job("standard", 1).expect("j2");
+        store.set_images(j1.id, "front.png", None).expect("img1");
+        store.set_images(j2.id, "front.png", None).expect("img2");
+        let state = Arc::new(Mutex::new(AppState::new(store)));
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let finish = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let slow = SlowPrinter {
+            started: started.clone(),
+            finish: finish.clone(),
+        };
+
+        let state_clone = state.clone();
+        let first = tokio::spawn(async move { run_print_job(state_clone, j1.id, slow).await });
+        started.notified().await;
+
+        // Second job must be rejected with 409 while the first is printing.
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let second = run_print_job(
+            state.clone(),
+            j2.id,
+            RecordingPrinter {
+                recorded_copies: recorded.clone(),
+            },
+        )
+        .await;
+        assert_eq!(second.err(), Some(StatusCode::CONFLICT));
+        assert!(recorded.lock().expect("lock").is_empty());
+
+        finish.store(true, std::sync::atomic::Ordering::SeqCst);
+        let first_res = first.await.expect("join").expect("print ok");
+        assert_eq!(first_res.status, Status::Printed);
+        assert!(state.lock().await.active_print.is_none());
     }
 }
