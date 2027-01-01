@@ -9,7 +9,7 @@ use axum::{
     routing::{get, post},
 };
 use image::ImageFormat;
-use printer::{FakePrinter, Printer};
+use printer::{FakePrinter, PrintJob, Printer};
 use serde::{Deserialize, Serialize};
 use std::io::ErrorKind;
 use std::path::PathBuf;
@@ -225,22 +225,25 @@ async fn get_job(
     }
 }
 
+async fn reserve_job_for_upload(state: &SharedState, id: u32) -> Result<(), StatusCode> {
+    let mut state = state.lock().await;
+    match state.jobs.iter_mut().find(|j| j.id == id) {
+        Some(job) if job.status != Status::InQueue || job.uploading => Err(StatusCode::CONFLICT),
+        Some(job) => {
+            job.uploading = true;
+            Ok(())
+        }
+        None => Err(StatusCode::NOT_FOUND),
+    }
+}
+
 async fn upload_images(
     State(state): State<SharedState>,
     Path(id): Path<u32>,
     mut multipart: Multipart,
 ) -> Result<Json<Job>, StatusCode> {
     // Reserve the job so concurrent uploads or /print cannot interleave.
-    {
-        let mut state = state.lock().await;
-        match state.jobs.iter_mut().find(|j| j.id == id) {
-            Some(job) if job.status != Status::InQueue || job.uploading => {
-                return Err(StatusCode::CONFLICT);
-            }
-            Some(job) => job.uploading = true,
-            None => return Err(StatusCode::NOT_FOUND),
-        }
-    }
+    reserve_job_for_upload(&state, id).await?;
     let guard = UploadGuard::new(state.clone(), id);
 
     let result = handle_upload_images(&state, id, &mut multipart).await;
@@ -431,39 +434,68 @@ async fn print_job(
     State(state): State<SharedState>,
     Path(id): Path<u32>,
 ) -> Result<Json<Job>, StatusCode> {
-    // get job but with status, upload, and front image checks
-    let job: Job = {
+    run_print_job(state, id, FakePrinter::default()).await
+}
+
+async fn run_print_job<P>(state: SharedState, id: u32, printer: P) -> Result<Json<Job>, StatusCode>
+where
+    P: Printer + Send + 'static,
+{
+    let print_job: PrintJob = {
         let mut state = state.lock().await;
         match state.jobs.iter_mut().find(|j| j.id == id) {
             Some(job) if job.status != Status::InQueue || job.uploading => {
                 return Err(StatusCode::CONFLICT);
             }
-            Some(job) if job.front_image.is_none() => return Err(StatusCode::CONFLICT),
             Some(job) => {
+                let front_name = job.front_image.as_ref().ok_or(StatusCode::CONFLICT)?;
+                let job_dir = PathBuf::from(UPLOADS_DIR).join(job.id.to_string());
+                let front_image = job_dir.join(front_name);
+                let back_image = job.back_image.as_ref().map(|b| job_dir.join(b));
+
                 job.status = Status::Printing;
-                job.clone()
+                PrintJob {
+                    job_id: job.id,
+                    card_type: job.card_type.clone(),
+                    copies: job.copies,
+                    front_image,
+                    back_image,
+                }
             }
             None => return Err(StatusCode::NOT_FOUND),
         }
     };
 
-    // demo printer action here
-    let result = FakePrinter.print(job.id, &job.card_type, job.copies);
+    // Run both printing and the final status update inside a spawned task so a
+    // client disconnect (dropping this handler future) cannot leave the job in Printing.
+    let task_state = state.clone();
+    let handle = tokio::spawn(async move {
+        let print_result = tokio::task::spawn_blocking(move || printer.print(&print_job)).await;
 
-    // normal state lock procedure
-    let mut state = state.lock().await;
+        let mut state = task_state.lock().await;
+        let stored = state
+            .jobs
+            .iter_mut()
+            .find(|j| j.id == id)
+            .ok_or(StatusCode::NOT_FOUND)?;
 
-    // find print job and check status AGAIN
-    let stored = state.jobs.iter_mut().find(|j| j.id == id).unwrap();
-    match result {
-        Ok(()) => {
-            stored.status = Status::Printed;
-            Ok(Json(stored.clone()))
+        match print_result {
+            Ok(Ok(())) => {
+                stored.status = Status::Printed;
+                Ok(stored.clone())
+            }
+            // Covers both printer errors and panics inside `spawn_blocking`.
+            Ok(Err(_)) | Err(_) => {
+                stored.status = Status::InQueue;
+                Err(StatusCode::INTERNAL_SERVER_ERROR)
+            }
         }
-        Err(_) => {
-            stored.status = Status::InQueue;
-            Err(StatusCode::INTERNAL_SERVER_ERROR)
-        }
+    });
+
+    match handle.await {
+        Ok(Ok(job)) => Ok(Json(job)),
+        Ok(Err(status)) => Err(status),
+        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
     }
 }
 
@@ -571,5 +603,143 @@ mod tests {
         assert!(!dir.join("back.bmp").exists());
 
         let _ = fs::remove_dir_all(&dir).await;
+    }
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        std::env::temp_dir().join(format!("ucp-api-{label}-{nanos}"))
+    }
+
+    fn state_with_job(status: Status, front_image: Option<&str>) -> SharedState {
+        Arc::new(Mutex::new(AppState {
+            jobs: vec![Job {
+                id: 1,
+                card_type: "standard".to_string(),
+                status,
+                copies: 2,
+                front_image: front_image.map(str::to_owned),
+                back_image: None,
+                uploading: false,
+            }],
+            next_id: 1,
+        }))
+    }
+
+    struct PanicPrinter;
+    impl Printer for PanicPrinter {
+        fn print(&self, _job: &PrintJob) -> Result<(), String> {
+            panic!("simulated printer panic");
+        }
+    }
+
+    struct SlowPrinter {
+        started: Arc<tokio::sync::Notify>,
+        finish: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl Printer for SlowPrinter {
+        fn print(&self, _job: &PrintJob) -> Result<(), String> {
+            self.started.notify_one();
+            while !self.finish.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn fake_printer_records_all_fields() {
+        let dir = temp_dir("fake-printer");
+        let printer = FakePrinter::new(&dir);
+        let job = PrintJob {
+            job_id: 7,
+            card_type: "student".to_string(),
+            copies: 3,
+            front_image: PathBuf::from("uploads/7/front.png"),
+            back_image: Some(PathBuf::from("uploads/7/back.bmp")),
+        };
+
+        printer.print(&job).expect("fake printer write");
+        let content = std::fs::read_to_string(dir.join("job-7.txt")).expect("read record");
+        assert!(content.contains("job 7: student x 3"));
+        assert!(content.contains("front: uploads/7/front.png"));
+        assert!(content.contains("back: uploads/7/back.bmp"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fake_printer_records_none_when_no_back_image() {
+        let dir = temp_dir("fake-printer-no-back");
+        let printer = FakePrinter::new(&dir);
+        let job = PrintJob {
+            job_id: 8,
+            card_type: "standard".to_string(),
+            copies: 1,
+            front_image: PathBuf::from("uploads/8/front.png"),
+            back_image: None,
+        };
+
+        printer.print(&job).expect("fake printer write");
+        let content = std::fs::read_to_string(dir.join("job-8.txt")).expect("read record");
+        assert!(content.contains("back: none"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn panicking_printer_resets_status_to_in_queue() {
+        let state = state_with_job(Status::InQueue, Some("front.png"));
+        let res = run_print_job(state.clone(), 1, PanicPrinter).await;
+        assert_eq!(res.err(), Some(StatusCode::INTERNAL_SERVER_ERROR));
+
+        let status = state.lock().await.jobs[0].status;
+        assert_eq!(status, Status::InQueue);
+    }
+
+    #[tokio::test]
+    async fn client_disconnect_still_completes_print_and_updates_status() {
+        let state = state_with_job(Status::InQueue, Some("front.png"));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let finish = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let printer = SlowPrinter {
+            started: started.clone(),
+            finish: finish.clone(),
+        };
+
+        // Start the handler future and drop it once printing has started,
+        // simulating a client disconnect mid-request.
+        {
+            let mut fut = Box::pin(run_print_job(state.clone(), 1, printer));
+            tokio::select! {
+                _ = &mut fut => panic!("slow printer finished before disconnect"),
+                _ = started.notified() => {}
+            }
+            // `fut` is dropped here while the printer is still running.
+        }
+
+        // Job is Printing while the printer is still busy.
+        assert_eq!(state.lock().await.jobs[0].status, Status::Printing);
+
+        // Allow the printer to finish; the spawned task should update status to Printed.
+        finish.store(true, std::sync::atomic::Ordering::SeqCst);
+        for _ in 0..50 {
+            if state.lock().await.jobs[0].status == Status::Printed {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(state.lock().await.jobs[0].status, Status::Printed);
+    }
+
+    #[tokio::test]
+    async fn upload_rejected_while_printing_or_printed() {
+        for status in [Status::Printing, Status::Printed] {
+            let state = state_with_job(status, Some("front.png"));
+            let res = reserve_job_for_upload(&state, 1).await;
+            assert_eq!(res.err(), Some(StatusCode::CONFLICT));
+        }
     }
 }
