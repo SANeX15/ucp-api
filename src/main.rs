@@ -9,7 +9,7 @@ use axum::{
     routing::{get, post},
 };
 use image::ImageFormat;
-use printer::{FakePrinter, PrintJob, Printer};
+use printer::{FakePrinter, PrintError, PrintJob, Printer};
 use serde::{Deserialize, Serialize};
 use std::io::ErrorKind;
 use std::path::PathBuf;
@@ -38,6 +38,7 @@ enum Status {
     PaymentPending,
     Printing,
     Printed,
+    NeedsReview,
 }
 
 #[derive(Deserialize)]
@@ -46,12 +47,19 @@ struct NewJob {
     copies: u32,
 }
 
+#[derive(Deserialize)]
+struct ResolveJob {
+    copies_printed: u32,
+}
+
 #[derive(Serialize, Clone)]
 struct Job {
     id: u32,
     card_type: String,
     status: Status,
     copies: u32,
+    copies_printed: u32,
+    last_error: Option<String>,
     front_image: Option<String>,
     back_image: Option<String>,
     #[serde(skip)]
@@ -158,6 +166,7 @@ async fn main() {
             post(upload_images).layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY_BYTES)),
         )
         .route("/jobs/{id}/print", post(print_job))
+        .route("/jobs/{id}/resolve", post(resolve_job))
         .route_layer(middleware::from_fn_with_state(token, require_token))
         .route("/health", get(get_health))
         .with_state(state);
@@ -203,6 +212,8 @@ async fn create_job(
         card_type: job.card_type,
         status: Status::InQueue,
         copies: job.copies,
+        copies_printed: 0,
+        last_error: None,
         front_image: None,
         back_image: None,
         uploading: false,
@@ -228,7 +239,9 @@ async fn get_job(
 async fn reserve_job_for_upload(state: &SharedState, id: u32) -> Result<(), StatusCode> {
     let mut state = state.lock().await;
     match state.jobs.iter_mut().find(|j| j.id == id) {
-        Some(job) if job.status != Status::InQueue || job.uploading => Err(StatusCode::CONFLICT),
+        Some(job) if job.status != Status::InQueue || job.uploading || job.copies_printed > 0 => {
+            Err(StatusCode::CONFLICT)
+        }
         Some(job) => {
             job.uploading = true;
             Ok(())
@@ -437,11 +450,50 @@ async fn print_job(
     run_print_job(state, id, FakePrinter::default()).await
 }
 
+async fn resolve_job(
+    State(state): State<SharedState>,
+    Path(id): Path<u32>,
+    Json(payload): Json<ResolveJob>,
+) -> Result<Json<Job>, StatusCode> {
+    resolve_job_inner(&state, id, payload.copies_printed).await
+}
+
+async fn resolve_job_inner(
+    state: &SharedState,
+    id: u32,
+    confirmed_copies_printed: u32,
+) -> Result<Json<Job>, StatusCode> {
+    let mut state = state.lock().await;
+    let job = state
+        .jobs
+        .iter_mut()
+        .find(|j| j.id == id)
+        .ok_or(StatusCode::NOT_FOUND)?;
+
+    if job.status != Status::NeedsReview {
+        return Err(StatusCode::CONFLICT);
+    }
+
+    if confirmed_copies_printed < job.copies_printed || confirmed_copies_printed > job.copies {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    job.copies_printed = confirmed_copies_printed;
+    job.last_error = None;
+    job.status = if job.copies_printed == job.copies {
+        Status::Printed
+    } else {
+        Status::InQueue
+    };
+
+    Ok(Json(job.clone()))
+}
+
 async fn run_print_job<P>(state: SharedState, id: u32, printer: P) -> Result<Json<Job>, StatusCode>
 where
     P: Printer + Send + 'static,
 {
-    let print_job: PrintJob = {
+    let (print_job, remaining): (PrintJob, u32) = {
         let mut state = state.lock().await;
         match state.jobs.iter_mut().find(|j| j.id == id) {
             Some(job) if job.status != Status::InQueue || job.uploading => {
@@ -449,18 +501,26 @@ where
             }
             Some(job) => {
                 let front_name = job.front_image.as_ref().ok_or(StatusCode::CONFLICT)?;
+                let remaining = job.copies.saturating_sub(job.copies_printed);
+                if remaining == 0 {
+                    return Err(StatusCode::CONFLICT);
+                }
+
                 let job_dir = PathBuf::from(UPLOADS_DIR).join(job.id.to_string());
                 let front_image = job_dir.join(front_name);
                 let back_image = job.back_image.as_ref().map(|b| job_dir.join(b));
 
                 job.status = Status::Printing;
-                PrintJob {
-                    job_id: job.id,
-                    card_type: job.card_type.clone(),
-                    copies: job.copies,
-                    front_image,
-                    back_image,
-                }
+                (
+                    PrintJob {
+                        job_id: job.id,
+                        card_type: job.card_type.clone(),
+                        copies: remaining,
+                        front_image,
+                        back_image,
+                    },
+                    remaining,
+                )
             }
             None => return Err(StatusCode::NOT_FOUND),
         }
@@ -481,12 +541,36 @@ where
 
         match print_result {
             Ok(Ok(())) => {
+                stored.copies_printed = stored
+                    .copies_printed
+                    .saturating_add(remaining)
+                    .min(stored.copies);
                 stored.status = Status::Printed;
+                stored.last_error = None;
                 Ok(stored.clone())
             }
-            // Covers both printer errors and panics inside `spawn_blocking`.
-            Ok(Err(_)) | Err(_) => {
+            Ok(Err(PrintError::ConfirmedFailure(message))) => {
+                // Confirmed nothing printed in this attempt; keep running total untouched.
                 stored.status = Status::InQueue;
+                stored.last_error = Some(message);
+                Err(StatusCode::INTERNAL_SERVER_ERROR)
+            }
+            Ok(Err(PrintError::Unknown {
+                message,
+                copies_printed,
+            })) => {
+                stored.copies_printed = stored
+                    .copies_printed
+                    .saturating_add(copies_printed)
+                    .min(stored.copies);
+                stored.status = Status::NeedsReview;
+                stored.last_error = Some(message);
+                Err(StatusCode::INTERNAL_SERVER_ERROR)
+            }
+            // Panic inside `spawn_blocking`: outcome is unknown, keep running total untouched.
+            Err(_) => {
+                stored.status = Status::NeedsReview;
+                stored.last_error = Some("printer panicked; outcome unknown".to_string());
                 Err(StatusCode::INTERNAL_SERVER_ERROR)
             }
         }
@@ -614,12 +698,23 @@ mod tests {
     }
 
     fn state_with_job(status: Status, front_image: Option<&str>) -> SharedState {
+        state_with_job_copies(status, front_image, 2, 0)
+    }
+
+    fn state_with_job_copies(
+        status: Status,
+        front_image: Option<&str>,
+        copies: u32,
+        copies_printed: u32,
+    ) -> SharedState {
         Arc::new(Mutex::new(AppState {
             jobs: vec![Job {
                 id: 1,
                 card_type: "standard".to_string(),
                 status,
-                copies: 2,
+                copies,
+                copies_printed,
+                last_error: None,
                 front_image: front_image.map(str::to_owned),
                 back_image: None,
                 uploading: false,
@@ -630,8 +725,40 @@ mod tests {
 
     struct PanicPrinter;
     impl Printer for PanicPrinter {
-        fn print(&self, _job: &PrintJob) -> Result<(), String> {
+        fn print(&self, _job: &PrintJob) -> Result<(), PrintError> {
             panic!("simulated printer panic");
+        }
+    }
+
+    struct ConfirmedFailPrinter;
+    impl Printer for ConfirmedFailPrinter {
+        fn print(&self, _job: &PrintJob) -> Result<(), PrintError> {
+            Err(PrintError::ConfirmedFailure("cover open".to_string()))
+        }
+    }
+
+    struct PartialThenFailPrinter {
+        printed_in_attempt: u32,
+    }
+    impl Printer for PartialThenFailPrinter {
+        fn print(&self, _job: &PrintJob) -> Result<(), PrintError> {
+            Err(PrintError::Unknown {
+                message: "jam after partial print".to_string(),
+                copies_printed: self.printed_in_attempt,
+            })
+        }
+    }
+
+    struct RecordingPrinter {
+        recorded_copies: Arc<std::sync::Mutex<Vec<u32>>>,
+    }
+    impl Printer for RecordingPrinter {
+        fn print(&self, job: &PrintJob) -> Result<(), PrintError> {
+            self.recorded_copies
+                .lock()
+                .expect("record lock")
+                .push(job.copies);
+            Ok(())
         }
     }
 
@@ -640,7 +767,7 @@ mod tests {
         finish: Arc<std::sync::atomic::AtomicBool>,
     }
     impl Printer for SlowPrinter {
-        fn print(&self, _job: &PrintJob) -> Result<(), String> {
+        fn print(&self, _job: &PrintJob) -> Result<(), PrintError> {
             self.started.notify_one();
             while !self.finish.load(std::sync::atomic::Ordering::SeqCst) {
                 std::thread::sleep(std::time::Duration::from_millis(5));
@@ -690,13 +817,120 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn panicking_printer_resets_status_to_in_queue() {
-        let state = state_with_job(Status::InQueue, Some("front.png"));
+    async fn panicking_printer_sets_needs_review() {
+        let state = state_with_job_copies(Status::InQueue, Some("front.png"), 3, 1);
         let res = run_print_job(state.clone(), 1, PanicPrinter).await;
         assert_eq!(res.err(), Some(StatusCode::INTERNAL_SERVER_ERROR));
 
-        let status = state.lock().await.jobs[0].status;
-        assert_eq!(status, Status::InQueue);
+        let guard = state.lock().await;
+        assert_eq!(guard.jobs[0].status, Status::NeedsReview);
+        assert_eq!(guard.jobs[0].copies_printed, 1);
+    }
+
+    #[tokio::test]
+    async fn confirmed_failure_returns_to_in_queue_preserving_copies_printed() {
+        let state = state_with_job_copies(Status::InQueue, Some("front.png"), 3, 1);
+        let res = run_print_job(state.clone(), 1, ConfirmedFailPrinter).await;
+        assert_eq!(res.err(), Some(StatusCode::INTERNAL_SERVER_ERROR));
+
+        let guard = state.lock().await;
+        assert_eq!(guard.jobs[0].status, Status::InQueue);
+        assert_eq!(guard.jobs[0].copies_printed, 1);
+    }
+
+    #[tokio::test]
+    async fn partial_print_resolve_then_print_remaining_two() {
+        let state = state_with_job_copies(Status::InQueue, Some("front.png"), 3, 0);
+
+        // First attempt prints 1 of 3 then fails with unknown outcome.
+        let res = run_print_job(
+            state.clone(),
+            1,
+            PartialThenFailPrinter {
+                printed_in_attempt: 1,
+            },
+        )
+        .await;
+        assert_eq!(res.err(), Some(StatusCode::INTERNAL_SERVER_ERROR));
+        {
+            let guard = state.lock().await;
+            assert_eq!(guard.jobs[0].status, Status::NeedsReview);
+            assert_eq!(guard.jobs[0].copies_printed, 1);
+        }
+
+        // Cannot print or replace images while in NeedsReview.
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        assert_eq!(
+            run_print_job(
+                state.clone(),
+                1,
+                RecordingPrinter {
+                    recorded_copies: recorded.clone(),
+                },
+            )
+            .await
+            .err(),
+            Some(StatusCode::CONFLICT)
+        );
+        assert_eq!(
+            reserve_job_for_upload(&state, 1).await.err(),
+            Some(StatusCode::CONFLICT)
+        );
+
+        // Operator confirms 1 copy printed -> back to InQueue for the remaining 2.
+        let resolved = resolve_job_inner(&state, 1, 1).await.expect("resolve");
+        assert_eq!(resolved.status, Status::InQueue);
+        assert_eq!(resolved.copies_printed, 1);
+
+        // Images still cannot be replaced once copies_printed > 0.
+        assert_eq!(
+            reserve_job_for_upload(&state, 1).await.err(),
+            Some(StatusCode::CONFLICT)
+        );
+
+        // Printing again sends exactly 2 remaining copies.
+        let finished = run_print_job(
+            state.clone(),
+            1,
+            RecordingPrinter {
+                recorded_copies: recorded.clone(),
+            },
+        )
+        .await
+        .expect("second print");
+        assert_eq!(finished.status, Status::Printed);
+        assert_eq!(finished.copies_printed, 3);
+        assert_eq!(*recorded.lock().expect("record lock"), vec![2]);
+    }
+
+    #[tokio::test]
+    async fn resolve_validates_bounds_and_status() {
+        let state = state_with_job_copies(Status::NeedsReview, Some("front.png"), 3, 1);
+
+        // Too low (< recorded 1)
+        assert_eq!(
+            resolve_job_inner(&state, 1, 0).await.err(),
+            Some(StatusCode::BAD_REQUEST)
+        );
+        // Too high (> copies 3)
+        assert_eq!(
+            resolve_job_inner(&state, 1, 4).await.err(),
+            Some(StatusCode::BAD_REQUEST)
+        );
+        // Missing job
+        assert_eq!(
+            resolve_job_inner(&state, 99, 1).await.err(),
+            Some(StatusCode::NOT_FOUND)
+        );
+        // Confirm all 3 printed -> Printed
+        let resolved = resolve_job_inner(&state, 1, 3).await.expect("resolve all");
+        assert_eq!(resolved.status, Status::Printed);
+        assert_eq!(resolved.copies_printed, 3);
+        // No longer NeedsReview -> 409
+        assert_eq!(
+            resolve_job_inner(&state, 1, 3).await.err(),
+            Some(StatusCode::CONFLICT)
+        );
     }
 
     #[tokio::test]
